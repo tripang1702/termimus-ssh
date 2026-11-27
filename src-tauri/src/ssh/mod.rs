@@ -1,8 +1,11 @@
 use russh::client::{self, AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::client::{AgentClient, AgentStream};
+use russh::keys::agent::AgentIdentity;
 use russh::keys::ssh_key::HashAlg;
 use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg};
-use russh::{Disconnect, MethodKind};
+use russh::{cipher, kex, mac, Disconnect, MethodKind, Preferred};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -31,7 +34,75 @@ pub fn default_client_config() -> Arc<client::Config> {
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(15));
     config.keepalive_max = 4;
+    config.preferred = with_legacy_algorithms(config.preferred);
     Arc::new(config)
+}
+
+/// Legacy key exchanges offered as a last resort, for old embedded SSH
+/// servers (routers, switches, OLTs running Dropbear or vendor stacks) that
+/// support nothing in russh's modern defaults.
+const LEGACY_KEX: &[kex::Name] = &[
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_G14_SHA1,
+];
+
+/// RFC 8308 / OpenSSH strict-kex markers. They are not real key exchanges
+/// and must stay at the end of the kex list, after every real algorithm.
+const KEX_EXTENSION_MARKERS: &[kex::Name] = &[
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_SUPPORT_AS_SERVER,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
+/// AES-CBC only: 3DES is left out on purpose (64-bit block, Sweet32).
+const LEGACY_CIPHERS: &[cipher::Name] = &[cipher::AES_128_CBC, cipher::AES_256_CBC];
+
+/// Servers that only speak AES-CBC usually only speak SHA-1 MACs too.
+const LEGACY_MACS: &[mac::Name] = &[mac::HMAC_SHA1_ETM, mac::HMAC_SHA1];
+
+/// Appends legacy algorithms after russh's modern defaults. Negotiation picks
+/// the first algorithm in the client's list that the server also supports,
+/// so modern servers keep negotiating exactly what they did before; only
+/// servers that offer nothing better fall back to these.
+fn with_legacy_algorithms(mut preferred: Preferred) -> Preferred {
+    let mut kex_list: Vec<kex::Name> = preferred
+        .kex
+        .iter()
+        .filter(|k| !KEX_EXTENSION_MARKERS.contains(k))
+        .copied()
+        .collect();
+    append_missing(&mut kex_list, LEGACY_KEX);
+    append_missing(
+        &mut kex_list,
+        &preferred
+            .kex
+            .iter()
+            .filter(|k| KEX_EXTENSION_MARKERS.contains(k))
+            .copied()
+            .collect::<Vec<_>>(),
+    );
+    preferred.kex = Cow::Owned(kex_list);
+
+    let mut cipher_list = preferred.cipher.to_vec();
+    append_missing(&mut cipher_list, LEGACY_CIPHERS);
+    preferred.cipher = Cow::Owned(cipher_list);
+
+    let mut mac_list = preferred.mac.to_vec();
+    append_missing(&mut mac_list, LEGACY_MACS);
+    preferred.mac = Cow::Owned(mac_list);
+
+    preferred
+}
+
+fn append_missing<T: Copy + PartialEq>(list: &mut Vec<T>, extra: &[T]) {
+    for item in extra {
+        if !list.contains(item) {
+            list.push(*item);
+        }
+    }
 }
 
 /// Progress payload emitted to the frontend during connection handshake.
@@ -152,6 +223,10 @@ impl Handler for SshClientHandler {
 pub enum SshAuth {
     Password(String),
     PrivateKey { pem: String, passphrase: Option<String> },
+    /// Authenticate with a key held by the local SSH agent (e.g. Bitwarden,
+    /// 1Password, or the system OpenSSH agent). No key material is read or
+    /// stored by Termimus; the agent only signs the login challenge.
+    Agent,
 }
 
 #[derive(Clone)]
@@ -267,6 +342,144 @@ pub async fn authenticate_publickey_smart<H: russh::client::Handler>(
     Ok(res)
 }
 
+/// Connect to the local SSH agent at the platform endpoint: the socket named
+/// by `SSH_AUTH_SOCK` on Unix (OpenSSH, Bitwarden, 1Password, ...). The
+/// stream is boxed so every platform yields the same client type.
+#[cfg(unix)]
+async fn connect_ssh_agent() -> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>, String> {
+    AgentClient::connect_env()
+        .await
+        .map(|client| client.dynamic())
+        .map_err(|e| format!("Could not connect to the SSH agent (SSH_AUTH_SOCK): {e}"))
+}
+
+/// Connect to the local SSH agent at the platform endpoint: the OpenSSH
+/// agent named pipe on Windows, which is what Bitwarden Desktop exposes.
+/// The stream is boxed so every platform yields the same client type.
+#[cfg(windows)]
+async fn connect_ssh_agent() -> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>, String> {
+    AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
+        .await
+        .map(|client| client.dynamic())
+        .map_err(|e| {
+            format!("Could not connect to the SSH agent (\\\\.\\pipe\\openssh-ssh-agent): {e}")
+        })
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn connect_ssh_agent() -> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>, String> {
+    Err("SSH agent authentication is not supported on this platform".to_string())
+}
+
+/// The platform's SSH agent endpoint, for error messages: the socket named
+/// by `SSH_AUTH_SOCK` on Unix, the OpenSSH named pipe on Windows.
+#[cfg(unix)]
+fn agent_endpoint() -> String {
+    std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| "(SSH_AUTH_SOCK unset)".to_string())
+}
+
+#[cfg(windows)]
+fn agent_endpoint() -> String {
+    r"\\.\pipe\openssh-ssh-agent".to_string()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn agent_endpoint() -> String {
+    "(unsupported platform)".to_string()
+}
+
+/// Authenticate with a key held by the local SSH agent. Tries each identity
+/// the agent offers, in order, until the server accepts one — mirroring the
+/// publickey rejection behaviour of `authenticate_publickey_smart` (a
+/// rejected key with publickey still offered moves on to the next identity;
+/// a partial success, or publickey no longer offered, stops immediately so
+/// the keyboard-interactive fallback can proceed). The private key never
+/// leaves the agent; it only signs the login challenge.
+async fn authenticate_agent<H: russh::client::Handler>(
+    handle: &mut russh::client::Handle<H>,
+    username: &str,
+) -> Result<russh::client::AuthResult, String> {
+    let mut agent = connect_ssh_agent().await?;
+    let endpoint = agent_endpoint();
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| format!("SSH agent error: {e}"))?;
+    if identities.is_empty() {
+        return Err(format!(
+            "SSH agent at {endpoint} has no identities (is the key unlocked in the agent?)"
+        ));
+    }
+
+    // Rejected outright = no partial success and the server still offers
+    // publickey. Anything else means the key was accepted or publickey is
+    // off the table, so stop trying further identities.
+    let key_rejected = |r: &AuthResult| {
+        matches!(r, AuthResult::Failure { remaining_methods, partial_success: false } if remaining_methods.contains(&MethodKind::PublicKey))
+    };
+
+    let mut last_failure: Option<AuthResult> = None;
+    // The agent's last refusal, if every identity declined to sign: kept so
+    // the final error can say why (e.g. agent locked, user denied the
+    // prompt) instead of only that every identity declined.
+    let mut last_error: Option<String> = None;
+    for identity in &identities {
+        // Same RSA hash negotiation as `authenticate_publickey_smart`.
+        let is_rsa = identity.public_key().algorithm().is_rsa();
+        let best_hash = if is_rsa {
+            match handle.best_supported_rsa_hash().await {
+                Ok(Some(hash)) => hash,
+                _ => Some(HashAlg::Sha512),
+            }
+        } else {
+            None
+        };
+
+        let res = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                handle
+                    .authenticate_publickey_with(username, key.clone(), best_hash, &mut agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                handle
+                    .authenticate_certificate_with(username, certificate.clone(), best_hash, &mut agent)
+                    .await
+            }
+        };
+
+        match res {
+            Ok(AuthResult::Success) => return Ok(AuthResult::Success),
+            Ok(r) => {
+                if !key_rejected(&r) {
+                    return Ok(r);
+                }
+                last_failure = Some(r);
+            }
+            Err(e) => {
+                // The agent declined to sign with this identity: remember
+                // why and try the next one. A broken agent connection
+                // surfaces here too; trying the next identity is harmless
+                // and keeps the behaviour uniform.
+                last_error = Some(format!("{e}"));
+                continue;
+            }
+        }
+    }
+
+    match last_failure {
+        Some(r) => Ok(r),
+        None => Err(match last_error {
+            Some(e) => format!(
+                "SSH agent at {endpoint} declined to sign with every identity it holds (last error: {e})"
+            ),
+            None => format!(
+                "SSH agent at {endpoint} declined to sign with every identity it holds"
+            ),
+        }),
+    }
+}
+
 /// Keyboard-interactive prompts waiting for the user's answers, keyed by request id.
 /// Process-wide because terminal, SFTP and tunnel connections all share one dialog.
 static PENDING_AUTH_PROMPTS: LazyLock<
@@ -350,6 +563,7 @@ pub async fn authenticate<H: Handler>(
                 .map_err(|e| format!("Invalid private key: {e}"))?;
             authenticate_publickey_smart(handle, username, key_pair).await?
         }
+        SshAuth::Agent => authenticate_agent(handle, username).await?,
     };
 
     let (remaining, partial_success) = match first {
@@ -367,6 +581,13 @@ pub async fn authenticate<H: Handler>(
         SshAuth::PrivateKey { .. } => {
             "SSH key rejected by server (is its public key in authorized_keys?)".to_string()
         }
+        SshAuth::Agent if partial_success => {
+            "SSH agent key accepted, but the server requires another authentication method"
+                .to_string()
+        }
+        SshAuth::Agent => {
+            "SSH agent key rejected by server (is its public key in authorized_keys?)".to_string()
+        }
     };
     let Some(app) = app else { return Err(primary_rejected) };
     if !remaining.contains(&MethodKind::KeyboardInteractive) {
@@ -376,6 +597,7 @@ pub async fn authenticate<H: Handler>(
     let mut stored_password = match auth {
         SshAuth::Password(p) => Some(p.clone()),
         SshAuth::PrivateKey { .. } => None,
+        SshAuth::Agent => None,
     };
     let kbd_err = |e: russh::Error| format!("Keyboard-interactive auth error: {e}");
     let mut reply = handle
@@ -1187,5 +1409,49 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Some(vec!["123456".to_string()]));
         // A second answer (or an unknown id) must not be accepted.
         assert!(super::answer_auth_prompt("req-1", None).is_err());
+    }
+
+    #[test]
+    fn legacy_algorithms_follow_modern_defaults() {
+        let default = russh::Preferred::DEFAULT;
+        let preferred = super::with_legacy_algorithms(default.clone());
+
+        // Modern defaults keep their position at the front of every list.
+        let modern_kex: Vec<_> = default
+            .kex
+            .iter()
+            .filter(|k| !super::KEX_EXTENSION_MARKERS.contains(k))
+            .copied()
+            .collect();
+        assert_eq!(&preferred.kex[..modern_kex.len()], &modern_kex[..]);
+        assert_eq!(&preferred.cipher[..default.cipher.len()], &default.cipher[..]);
+        assert_eq!(&preferred.mac[..default.mac.len()], &default.mac[..]);
+
+        for k in super::LEGACY_KEX {
+            assert!(preferred.kex.contains(k), "missing legacy kex {k:?}");
+        }
+        for c in super::LEGACY_CIPHERS {
+            assert!(preferred.cipher.contains(c), "missing legacy cipher {c:?}");
+        }
+        for m in super::LEGACY_MACS {
+            assert!(preferred.mac.contains(m), "missing legacy mac {m:?}");
+        }
+    }
+
+    #[test]
+    fn kex_extension_markers_stay_last() {
+        let preferred = super::with_legacy_algorithms(russh::Preferred::DEFAULT);
+        let first_marker = preferred
+            .kex
+            .iter()
+            .position(|k| super::KEX_EXTENSION_MARKERS.contains(k))
+            .expect("default kex list carries extension markers");
+        assert!(preferred.kex[first_marker..]
+            .iter()
+            .all(|k| super::KEX_EXTENSION_MARKERS.contains(k)));
+        // Strict-kex (Terrapin mitigation) must still be advertised.
+        assert!(preferred
+            .kex
+            .contains(&russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT));
     }
 }

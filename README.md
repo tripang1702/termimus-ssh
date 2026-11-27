@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>The Local-First, Zero-Knowledge SSH Client & Server Management Suite</strong><br>
-  A modern, self-hosted Termius alternative for Linux, macOS, and Windows · <strong>v0.9.0</strong>
+  A modern, self-hosted Termius alternative for Linux, macOS, and Windows · <strong>v0.10.0</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/termimus/termimus-ssh/releases"><img src="https://img.shields.io/badge/release-v0.9.0-00d2b4.svg?style=flat&label=version" alt="Version v0.9.0" /></a>
+  <a href="https://github.com/termimus/termimus-ssh/releases"><img src="https://img.shields.io/badge/release-v0.10.0-00d2b4.svg?style=flat&label=version" alt="Version v0.10.0" /></a>
   <a href="https://ko-fi.com/termimus"><img src="https://img.shields.io/badge/Ko--fi-Support%20Project-FF5E5B?logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
   <a href="https://github.com/termimus/termimus-ssh/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://github.com/termimus/termimus-ssh/pkgs/container/termimus-sync"><img src="https://img.shields.io/badge/docker-ghcr.io-blue?logo=docker" alt="Docker Image" /></a>
@@ -59,9 +59,9 @@ Prebuilt installers for every release are published automatically to the **[GitH
 - **Quick Connect**: Instant fuzzy-search launcher accessible anywhere with `Ctrl+K`.
 
 ### 🗂️ Workspaces & Multi-Server Cluster Launcher
-- **Multi-Server Layout Presets**: Design and save complex multi-terminal split layouts (Single, Vertical 2-way, Horizontal 2-way, 3-way, 4-way Grid, 6-way Matrix) with assigned hosts for each pane.
+- **Multi-Server Layout Presets**: Design and save complex multi-terminal split layouts (Side by Side, Top & Bottom, 1 Left + 2 Right, 2 Top + 1 Bottom, Triple Column, 2×2 Grid) with assigned hosts for each pane.
 - **1-Click Cluster Launcher**: Atomic multi-session launcher connects to all target machines simultaneously and arranges them into their pre-configured split panes with zero layout jitter.
-- **Interactive Blueprint Designer**: Visual layout designer to preview blueprints, assign hosts to panes, and customize workspace tags and colors.
+- **Interactive Blueprint Designer**: Visual layout designer to preview blueprints, assign hosts to panes, and toggle input broadcast on launch.
 - **Save Active Split as Preset**: Snapshot your current live split layout and open SSH sessions into a reusable workspace preset with a single click.
 
 ### 📂 Dual-Pane SFTP & In-App Code Editor
@@ -71,6 +71,7 @@ Prebuilt installers for every release are published automatically to the **[GitH
 
 ### 🔑 Keychain & Identity Management
 - **Private Key Vault & Import**: Securely store and organize SSH private keys (OpenSSH, PEM, PuTTY). Import directly from local key files or paste PEM text.
+- **SSH Agent Authentication**: Authenticate with a key held by your local SSH agent (Bitwarden, 1Password, KeePassXC, or the system OpenSSH agent) — no private key is imported into Termimus.
 - **Instant Public Key Derivation**: Automatically derive OpenSSH public key lines (`ssh-ed25519`, `ssh-rsa`, `ecdsa`) and SHA256 fingerprints from imported private keys to paste into remote `authorized_keys`.
 - **Private Key Reveal & Copy**: Securely inspect or copy decrypted private keys on demand when the vault is unlocked, protected with privacy blur.
 - **Password Identities**: Store reusable username & password combinations to assign across multiple hosts without re-typing.
@@ -137,8 +138,8 @@ Prebuilt installers for every release are published automatically to the **[GitH
 
 | Component | Version | Package |
 |---|---|---|
-| Desktop Client (Tauri + Rust + React) | `v0.9.0` | [Releases](https://github.com/termimus/termimus-ssh/releases) |
-| Self-Hosted Sync Server (Go) | `v0.9.0` | [`ghcr.io/termimus/termimus-sync`](https://github.com/termimus/termimus-sync) |
+| Desktop Client (Tauri + Rust + React) | `v0.10.0` | [Releases](https://github.com/termimus/termimus-ssh/releases) |
+| Self-Hosted Sync Server (Go) | `v0.10.0` | [`ghcr.io/termimus/termimus-sync`](https://github.com/termimus/termimus-sync) |
 
 ---
 

@@ -10,6 +10,9 @@ import {
   Copy,
   Pencil,
   Trash2,
+  AlertTriangle,
+  Loader2,
+  X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useWorkspaceStore, WorkspacePreset } from "../../stores/useWorkspaceStore";
@@ -18,6 +21,11 @@ import { useHostStore } from "../../stores/useHostStore";
 import { useConfirmStore } from "../../stores/useConfirmStore";
 import { getAllLeafPanes } from "../../lib/layoutTree";
 import { launchWorkspacePreset } from "../../lib/workspaceLauncher";
+import {
+  captureGroupAsPreset,
+  getPaneCountForLayout,
+  resolvePresetHosts,
+} from "../../lib/workspaceLayout";
 import { WorkspaceCard } from "./WorkspaceCard";
 import { WorkspaceModal } from "./WorkspaceModal";
 
@@ -29,12 +37,25 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
   const { t } = useTranslation();
   const {
     presets,
+    isLoading,
+    loadError,
     refresh,
     openCreateModal,
     openEditModal,
     duplicatePreset,
     deletePreset,
-  } = useWorkspaceStore();
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      presets: s.presets,
+      isLoading: s.isLoading,
+      loadError: s.error,
+      refresh: s.refresh,
+      openCreateModal: s.openCreateModal,
+      openEditModal: s.openEditModal,
+      duplicatePreset: s.duplicatePreset,
+      deletePreset: s.deletePreset,
+    }))
+  );
 
   useEffect(() => {
     refresh();
@@ -43,9 +64,10 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
   const { groups, activeGroupId, tabs } = useSessionStore(
     useShallow((s) => ({ groups: s.groups, activeGroupId: s.activeGroupId, tabs: s.tabs }))
   );
-  const { hosts } = useHostStore();
+  const hosts = useHostStore((s) => s.hosts);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [launchError, setLaunchError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -83,10 +105,14 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
     };
   }, [contextMenu]);
 
-  // Check if current active group in terminal has multiple panes
+  // Check if the active terminal group is a split that maps to a preset layout
   const activeGroup = groups.find((g) => g.id === activeGroupId);
   const activeLeafPanes = activeGroup ? getAllLeafPanes(activeGroup.rootPane) : [];
-  const canSaveActiveSplit = activeLeafPanes.length >= 2;
+  const activeCapture = useMemo(
+    () => (activeGroup ? captureGroupAsPreset(activeGroup.rootPane, tabs, hosts) : null),
+    [activeGroup, tabs, hosts]
+  );
+  const canSaveActiveSplit = activeCapture !== null;
 
   // Filter presets based on search query
   const filteredPresets = useMemo(() => {
@@ -109,46 +135,52 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
     });
   }, [presets, searchQuery, hosts]);
 
-  // Handle launching a preset
-  const handleLaunchPreset = async (preset: WorkspacePreset) => {
-    const success = await launchWorkspacePreset(preset);
-    if (success) {
-      onOpenTerminal();
+  // Launch a preset. Missing hosts are confirmed first (the layout collapses
+  // to the remaining ones); failures are surfaced instead of being swallowed.
+  const handleLaunchPreset = (preset: WorkspacePreset) => {
+    setLaunchError(null);
+    const resolved = resolvePresetHosts(preset, hosts);
+
+    const launch = () => {
+      try {
+        launchWorkspacePreset(preset, resolved.hosts);
+        onOpenTerminal();
+      } catch (e) {
+        setLaunchError(t("workspaces.launchFailed", { name: preset.name, error: String(e) }));
+      }
+    };
+
+    if (resolved.hosts.length === 0) {
+      setLaunchError(t("workspaces.launchNoHosts", { name: preset.name }));
+      return;
     }
+
+    if (resolved.missing > 0) {
+      useConfirmStore.getState().confirm({
+        title: t("workspaces.missingHostsConfirm.title"),
+        message: t("workspaces.missingHostsConfirm.message", {
+          name: preset.name,
+          missing: resolved.missing,
+          total: resolved.missing + resolved.hosts.length,
+          count: resolved.hosts.length,
+        }),
+        confirmLabel: t("workspaces.missingHostsConfirm.confirmLabel"),
+        onConfirm: launch,
+      });
+      return;
+    }
+
+    launch();
   };
 
   // 1-Click capture of active split screen
   const handleSaveActiveSplit = () => {
-    if (!activeGroup || activeLeafPanes.length < 2) return;
-
-    // Detect layout type by pane count
-    let layoutType: WorkspacePreset["layout"] = "split-vertical";
-    if (activeLeafPanes.length === 2) {
-      // Check if root split is row or column
-      layoutType =
-        activeGroup.rootPane.type === "split" && activeGroup.rootPane.direction === "column"
-          ? "split-horizontal"
-          : "split-vertical";
-    } else if (activeLeafPanes.length === 4) {
-      layoutType = "grid-4";
-    } else if (activeLeafPanes.length === 3) {
-      layoutType = "split-1-2";
-    }
-
-    const capturedNodes = activeLeafPanes.map((pane, idx) => {
-      const tab = tabs.find((t) => t.id === pane.activeTabId);
-      return {
-        paneIndex: idx,
-        hostId: tab ? tab.hostId : hosts[0]?.id || "",
-        label: tab ? tab.hostLabel : undefined,
-      };
-    });
-
+    if (!activeCapture || !activeGroup) return;
     openCreateModal({
-      name: `Active Cluster (${activeLeafPanes.length} Nodes)`,
-      description: "Saved from active split screen terminal layout",
-      layout: layoutType,
-      nodes: capturedNodes,
+      name: t("workspaces.capturedName", { count: activeLeafPanes.length }),
+      description: t("workspaces.capturedDescription"),
+      layout: activeCapture.layout,
+      nodes: activeCapture.nodes,
       broadcastOnLaunch: useSessionStore.getState().isGroupBroadcastActive(activeGroup.id),
     });
   };
@@ -159,7 +191,7 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
     title: string
   ) => {
     if (hosts.length === 0) return;
-    const required = layout === "grid-4" ? 4 : layout === "split-1-2" ? 3 : 2;
+    const required = getPaneCountForLayout(layout);
     const nodes = Array.from({ length: required }).map((_, idx) => ({
       paneIndex: idx,
       hostId: hosts[idx % hosts.length]?.id || hosts[0].id,
@@ -176,76 +208,92 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
   return (
     <div
       onContextMenu={handleBackgroundContextMenu}
-      className="flex h-full w-full flex-col overflow-y-auto bg-[var(--canvas)] text-[var(--text-primary)]"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--canvas)] p-4 text-[var(--text-primary)] select-none"
     >
-      {/* Top Header */}
-      <div className="border-b border-[var(--border)] bg-[var(--surface-container)]/40 px-6 py-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--primary)]/15 text-[var(--primary)] shadow-sm">
-                <Layers size={18} />
-              </div>
-              <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                {t("workspaces.title")}
-              </h1>
-            </div>
-            <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              {t("workspaces.subtitle")}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {canSaveActiveSplit && (
-              <button
-                onClick={handleSaveActiveSplit}
-                title={t("workspaces.saveActiveSplitTitle")}
-                className="flex items-center gap-1.5 rounded-xl border border-[var(--primary)]/40 bg-[var(--primary)]/10 px-3.5 py-2 text-xs font-semibold text-[var(--primary)] hover:bg-[var(--primary)]/20 transition-all shadow-sm cursor-pointer"
-              >
-                <BookmarkPlus size={14} />
-                <span>{t("workspaces.saveActiveSplit", { count: activeLeafPanes.length })}</span>
-              </button>
-            )}
-
-            <button
-              onClick={() => openCreateModal()}
-              className="flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-black shadow-md transition-all hover:bg-[var(--primary)]/90 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-            >
-              <Plus size={14} strokeWidth={2.5} />
-              <span>{t("workspaces.newWorkspace")}</span>
-            </button>
-          </div>
+      {/* Header */}
+      <div className="mb-4 flex items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold text-[var(--text-primary)] flex items-center gap-2">
+            <Layers size={18} className="text-[var(--accent)]" />
+            {t("workspaces.title")}
+          </h2>
+          <p className="text-xs text-[var(--text-muted)] mt-0.5">
+            {t("workspaces.subtitle")}
+          </p>
         </div>
 
-        {/* Filter and Overview Metrics */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <div className="relative">
-              <Search
-                size={13}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] pointer-events-none"
-              />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t("workspaces.searchPlaceholder")}
-                className="h-8 w-56 rounded-lg border border-[var(--border)] bg-[var(--surface-container)] pl-8 pr-2.5 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--primary)] focus:outline-none transition-all"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3 text-xs text-[var(--text-muted)] font-mono">
-            <span>{t("workspaces.presetsSaved", { count: presets.length })}</span>
-            <span>•</span>
-            <span>{t("workspaces.availableHosts", { count: hosts.length })}</span>
-          </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {canSaveActiveSplit && (
+            <button
+              onClick={handleSaveActiveSplit}
+              title={t("workspaces.saveActiveSplitTitle")}
+              className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--surface-high)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <BookmarkPlus size={14} />
+              {t("workspaces.saveActiveSplit", { count: activeLeafPanes.length })}
+            </button>
+          )}
+          <button
+            onClick={() => openCreateModal()}
+            className="flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-hover)] cursor-pointer"
+          >
+            <Plus size={14} /> {t("workspaces.newWorkspace")}
+          </button>
         </div>
       </div>
 
+      {/* Search Bar */}
+      <div className="relative mb-4">
+        <Search size={14} className="absolute left-3 top-2.5 text-[var(--text-muted)]" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder={t("workspaces.searchPlaceholder")}
+          className="w-full rounded-md border border-[var(--border)] bg-[var(--card)] pl-9 pr-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+        />
+      </div>
+
       {/* Main Content Area */}
-      <div className="flex-1 p-6">
-        {filteredPresets.length === 0 ? (
+      <div className="flex-1 overflow-y-auto">
+        {launchError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-start gap-2.5 rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3.5 py-2.5 text-xs text-[var(--danger)]"
+          >
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+            <span className="flex-1">{launchError}</span>
+            <button
+              onClick={() => setLaunchError(null)}
+              className="shrink-0 rounded p-0.5 hover:bg-[var(--danger)]/15 cursor-pointer"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        {loadError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center gap-2.5 rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3.5 py-2.5 text-xs text-[var(--danger)]"
+          >
+            <AlertTriangle size={14} className="shrink-0" />
+            <span className="flex-1">{t("workspaces.loadError", { error: loadError })}</span>
+            <button
+              onClick={() => refresh()}
+              className="shrink-0 rounded-lg border border-[var(--danger)]/40 px-2.5 py-1 font-medium hover:bg-[var(--danger)]/15 cursor-pointer"
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
+
+        {isLoading && presets.length === 0 ? (
+          <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--text-muted)]">
+            <Loader2 size={14} className="animate-spin" />
+            <span>{t("common.loading")}</span>
+          </div>
+        ) : filteredPresets.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border)] py-16 text-center">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--surface-container)] text-[var(--primary)] shadow-sm mb-3">
               <Layers size={26} />
@@ -277,7 +325,7 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
                     <div className="flex flex-wrap items-center justify-center gap-2">
                       <button
                         onClick={() =>
-                          handleCreateStarterPreset("split-vertical", "Dual Server Cluster")
+                          handleCreateStarterPreset("split-vertical", t("workspaces.starterNames.dual"))
                         }
                         className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-container)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--primary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                       >
@@ -287,7 +335,7 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
 
                       <button
                         onClick={() =>
-                          handleCreateStarterPreset("split-1-2", "Web + DB + Worker (3)")
+                          handleCreateStarterPreset("split-1-2", t("workspaces.starterNames.triple"))
                         }
                         className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-container)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--primary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                       >
@@ -297,7 +345,7 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
 
                       <button
                         onClick={() =>
-                          handleCreateStarterPreset("grid-4", "Quad Microservices (4)")
+                          handleCreateStarterPreset("grid-4", t("workspaces.starterNames.quad"))
                         }
                         className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-container)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--primary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                       >
@@ -311,7 +359,8 @@ export function WorkspaceView({ onOpenTerminal }: WorkspaceViewProps) {
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          // auto-fill: wide windows get more columns instead of stretching each card
+          <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(min(100%,300px),1fr))]">
             {filteredPresets.map((preset) => (
               <WorkspaceCard
                 key={preset.id}
