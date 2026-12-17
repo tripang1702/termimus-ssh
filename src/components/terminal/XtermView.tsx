@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { listen } from "@tauri-apps/api/event";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useTranslation } from "react-i18next";
@@ -19,8 +20,8 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
-import { api } from "../../lib/api";
-import { useSessionStore } from "../../stores/useSessionStore";
+import { api, type Host } from "../../lib/api";
+import { useSessionStore, ADHOC_HOST_PREFIX } from "../../stores/useSessionStore";
 import { useHostStore } from "../../stores/useHostStore";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useTerminalThemeStore } from "../../stores/useTerminalThemeStore";
@@ -28,7 +29,12 @@ import {
   applyTerminalAppearance,
   getTerminalTheme,
 } from "../../lib/terminalThemes";
-import { TerminalHighlighter } from "../../lib/terminalHighlighter";
+import {
+  TerminalHighlighter,
+  resumePausedRulesOnSettingsChange,
+} from "../../lib/highlight/TerminalHighlighter";
+import { getMatcher } from "../../lib/highlight/matcherClient";
+import { DEFAULT_PROFILE_ID } from "../../lib/highlight/builtins";
 import { findPaneContainingTab } from "../../lib/layoutTree";
 import { ConnectionProgress, ConnectionLog } from "./ConnectionProgress";
 import { TerminalSearchBar } from "./TerminalSearchBar";
@@ -85,6 +91,10 @@ interface TerminalSessionEntry {
 // Keeps active SSH sessions, PTY streams, and terminal buffers alive across
 // React layout reconciliations (splitting, moving tabs, un-splitting, resizing).
 const terminalPool = new Map<string, TerminalSessionEntry>();
+
+// App-wide, for the app's lifetime: any change to the highlight settings
+// resumes rules the matcher paused.
+resumePausedRulesOnSettingsChange(useTerminalThemeStore, getMatcher());
 
 /**
  * Extracts the last N lines from the active buffer of a pooled terminal session.
@@ -693,6 +703,7 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
   const host = useHostStore((s) => s.hosts.find((h) => h.id === hostId));
   const tab = useSessionStore((s) => s.tabs.find((t) => t.id === sessionId));
   const isLocal = sessionId.startsWith("local-") || Boolean(tab?.isLocal);
+  const adhoc = tab?.adhoc;
 
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [logs, setLogs] = useState<ConnectionLog[]>(
@@ -759,6 +770,26 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
     };
   }, [contextMenu]);
 
+  // The host a split of this session connects to: the saved host, or for a
+  // Quick Connect session to an unsaved host, the same ad-hoc target.
+  const splitTargetHost = (): Host | undefined => {
+    const saved = useHostStore.getState().hosts.find((h) => h.id === hostId);
+    if (saved || !tab?.adhoc) return saved;
+    const { address, port, username } = tab.adhoc;
+    const now = new Date().toISOString();
+    return {
+      id: `${ADHOC_HOST_PREFIX}${Date.now()}`,
+      label: `${username}@${address}`,
+      address,
+      port,
+      username,
+      auth_method: "password",
+      tags: ["quick"],
+      created_at: now,
+      updated_at: now,
+    };
+  };
+
   const handleSplitRight = () => {
     const { rootPane, splitPane, openSessionInSplit, openLocalSessionInSplit } = useSessionStore.getState();
     if (!rootPane) return;
@@ -774,8 +805,7 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
       openLocalSessionInSplit(pane.id, "row", "second");
       return;
     }
-    const hosts = useHostStore.getState().hosts;
-    const targetHost = hosts.find((h) => h.id === hostId);
+    const targetHost = splitTargetHost();
     if (targetHost) {
       openSessionInSplit(targetHost, pane.id, "row", "second");
     }
@@ -796,8 +826,7 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
       openLocalSessionInSplit(pane.id, "column", "second");
       return;
     }
-    const hosts = useHostStore.getState().hosts;
-    const targetHost = hosts.find((h) => h.id === hostId);
+    const targetHost = splitTargetHost();
     if (targetHost) {
       openSessionInSplit(targetHost, pane.id, "column", "second");
     }
@@ -827,7 +856,7 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
 
       const initialLog: ConnectionLog = {
         step: 1,
-        message: `Initiating connection to ${host?.address || "server"}...`,
+        message: `Initiating connection to ${host?.address || adhoc?.address || "server"}...`,
         timestamp: new Date().toISOString(),
         isError: false,
       };
@@ -845,8 +874,10 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
       setCurrentStep(1);
       setLogs([initialLog]);
 
-      api
-        .connectSsh(hostId, sessionId, cols, rows)
+      const connect = adhoc
+        ? api.connectSshAdhoc(sessionId, adhoc, cols, rows)
+        : api.connectSsh(hostId, sessionId, cols, rows);
+      connect
         .then(() => {
           const entry = terminalPool.get(sessionId);
           if (entry) {
@@ -870,7 +901,7 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
           termRef.current?.write(`\r\n\x1b[31mFailed to connect: ${errStr}\x1b[0m\r\n`);
         });
     },
-    [hostId, sessionId, host, setConnected, setError, isLocal]
+    [hostId, sessionId, host, adhoc, setConnected, setError, isLocal]
   );
 
   useEffect(() => {
@@ -926,6 +957,13 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
 
       const fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
+
+      // Unicode 11 character widths, matching what remote shells (glibc
+      // wcwidth) assume. With xterm's default Unicode 6 table, emoji such as
+      // the ⚡ in zsh's agnoster root prompt take 1 cell here but 2 in zsh,
+      // which shifts the cursor and garbles line editing on that prompt.
+      term.loadAddon(new Unicode11Addon());
+      term.unicode.activeVersion = "11";
 
       const searchAddon = new SearchAddon({
         highlightLimit: 2000,
@@ -1094,7 +1132,8 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
       const highlighter = new TerminalHighlighter(term, () => {
         const s = useTerminalThemeStore.getState();
         return {
-          enabled: s.highlight,
+          settings: s.highlight,
+          profileId: DEFAULT_PROFILE_ID,
           colors: getTerminalTheme(s.themeId).semantic,
         };
       });

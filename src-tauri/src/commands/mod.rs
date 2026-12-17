@@ -487,6 +487,10 @@ pub fn folder_save(
     parent_id: Option<String>,
     id: Option<String>,
 ) -> Result<Folder, String> {
+    let parent_id = parent_id.filter(|p| !p.is_empty());
+    if let Some(pid) = &parent_id {
+        state.db.validate_folder_parent(id.as_deref(), pid)?;
+    }
     let now = Utc::now().to_rfc3339();
     let (id, created_at) = if let Some(fid) = id {
         let existing = state.db.get_folder(&fid).map_err(|e| e.to_string())?;
@@ -626,6 +630,59 @@ pub async fn ssh_connect(
     }
 
     result
+}
+
+/// Where a Quick Connect session to an unsaved host connects.
+#[derive(Debug, Deserialize)]
+pub struct AdhocTarget {
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+}
+
+/// Quick Connect to a host that is not saved: there is no host row and no
+/// stored credential, so the login uses the SSH agent if one is running and
+/// otherwise asks the user for a password (or keyboard-interactive answers).
+/// Host key verification goes through `SshClientHandler` like every
+/// connection.
+#[tauri::command]
+pub async fn ssh_connect_adhoc(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    target: AdhocTarget,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let address = target.address.trim().to_string();
+    let username = target.username.trim().to_string();
+    let port = target.port;
+    if address.is_empty() {
+        return Err("No host address given".to_string());
+    }
+    if username.is_empty() {
+        return Err("No username given".to_string());
+    }
+    if port == 0 {
+        return Err("Invalid port".to_string());
+    }
+
+    state
+        .ssh
+        .connect(
+            app,
+            state.db.clone(),
+            session_id,
+            None,
+            address,
+            port,
+            username,
+            crate::ssh::SshAuth::Interactive,
+            cols,
+            rows,
+            None,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -1539,6 +1596,32 @@ pub fn known_host_delete(
     port: u16,
 ) -> Result<(), String> {
     state.db.delete_known_host(&address, port).map_err(|e| e.to_string())
+}
+
+/// Trusts a server's new host key after the user confirmed the "host key
+/// changed" dialog. Only replaces the entry while it still holds
+/// `old_fingerprint`, the key the dialog showed, so a stale dialog can never
+/// overwrite a newer decision. The next connection is verified against
+/// `new_fingerprint` as usual.
+#[tauri::command]
+pub fn known_host_trust_new_key(
+    state: State<AppState>,
+    address: String,
+    port: u16,
+    old_fingerprint: String,
+    new_key_type: String,
+    new_fingerprint: String,
+) -> Result<(), String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let replaced = state
+        .db
+        .replace_known_host_key(&address, port, &old_fingerprint, &new_key_type, &new_fingerprint, &now)
+        .map_err(|e| e.to_string())?;
+    if replaced {
+        Ok(())
+    } else {
+        Err("The trusted key for this host changed in the meantime. Connect again to review it.".to_string())
+    }
 }
 
 // ================= BACKUP & RESTORE COMMANDS =================

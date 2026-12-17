@@ -9,6 +9,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Russian interface** — choose Русский in Settings → General to use Termimus
+  in Russian. The Quick Connect dialog, update notice and lock screen are now
+  translated in every language too. (#97)
+
+- **Nested host groups** — groups can now contain subgroups, to any depth.
+  Create one with New Group from inside a group or with New Subgroup from a
+  group's context menu, and move a group by choosing its Parent Group in
+  Edit Group. A breadcrumb shows where you are, host counts include
+  subgroups, and searching inside a group also finds hosts in its subgroups.
+  (#95, part of #87)
+
+- **Changed host key prompt** — when a server presents a different host key
+  than the one you trusted, Termimus now shows both fingerprints and lets you
+  trust the new key right away, instead of only an error that sent you to
+  Known Hosts. The connection is still refused until you choose; press Retry
+  after trusting the new key. (#100)
+
+### Changed
+
+- **Deleting a group** now moves its hosts and subgroups up to the parent
+  group instead of to Ungrouped.
+- **Smarter keyword highlighting** — timestamps and code like `std::vec` are
+  no longer mistaken for IP addresses, plural and past forms ("errors",
+  "failed") are recognized, and Cisco-style MAC addresses (`001a.2b3c.4d5e`)
+  are highlighted. Highlighting keeps up with continuous output and stays
+  aligned on wrapped lines and wide characters. Text a program already
+  colored is left as is, and full-screen apps like vim and htop are not
+  highlighted (both configurable in Settings → Terminal & Theme). A rule that
+  repeatedly takes too long is paused instead of slowing the app, and
+  Settings marks it with a Resume button; Settings also says when
+  highlighting cannot run at all. (#93)
+
+### Fixed
+
+- **macOS: connections to local network hosts** — Termimus now asks for the
+  macOS Local Network permission, so SSH, SFTP and tunnels to LAN hosts no
+  longer fail with "No route to host" (error 65) when the app is opened from
+  Finder or the Dock. If the permission is denied, the error now explains
+  where to allow it. (#80, part of #71)
+- **High CPU usage while idle** — the pulsing "vault unlocked" and update
+  indicators in the sidebar kept the app redrawing continuously, even with
+  nothing open. They are now static. (#88)
+- **Prompts with emoji** — the terminal now uses the same character widths as
+  remote shells, so prompts containing emoji such as ⚡ (zsh's agnoster theme
+  as root) no longer shift the cursor or garble line editing. (#90)
+- **IP highlighting** — clock times like `14:41:16` are no longer highlighted
+  as IPv6 addresses. (#89)
+- **Quick Connect to unsaved hosts** — typing an address such as
+  `user@203.0.113.10` or `[2001:db8::1]:2222` in Quick Connect now connects
+  instead of failing with "Host not found". Termimus uses your SSH agent if
+  one is running and otherwise asks for the password. (#99, closes #94)
+
+### Security
+
+- **Dependency updates** — updated the SSH library and its RSA
+  implementation to fix a timing side channel that could leak RSA private
+  key material (Marvin Attack), and updated a cookie library used by the app
+  framework.
+
 ## [0.10.0] - 2026-11-26
 
 ### Added
